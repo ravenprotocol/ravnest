@@ -19,8 +19,18 @@ Streaming
 ---------
 Server-sent events (SSE) are returned when the request body contains
 ``"stream": true``.  Each event is a JSON-encoded delta: ``data: {...}\n\n``.
-(Actual token-by-token streaming requires a backend that supports it; this
-release buffers the full response and sends a single event.)
+
+Authentication
+--------------
+Pass ``api_keys`` to require a valid key on all non-public endpoints.
+Clients authenticate with either header::
+
+    Authorization: Bearer <key>
+    X-API-Key: <key>
+
+Public endpoints (no key required): ``GET /``, ``GET /health``.
+All POST endpoints and ``GET /nodes`` require authentication when
+``api_keys`` is set.
 
 Usage
 -----
@@ -30,7 +40,12 @@ Usage
     orch = Orchestrator()
     orch.add_local_compute(OllamaBackend("llama3.2"))
 
+    # No auth
     server = GatewayServer(orchestrator=orch, port=8080)
+
+    # With API key(s)
+    server = GatewayServer(orchestrator=orch, port=8080,
+                           api_keys=["sk-secret1", "sk-secret2"])
     server.run()          # blocking
     # or: await server.arun()
 """
@@ -41,7 +56,7 @@ import asyncio
 import json
 import logging
 import time
-from typing import Optional
+from typing import List, Optional, Set
 
 from .base         import GatewayRequest, GatewayResponse
 from .orchestrator import Orchestrator
@@ -70,11 +85,24 @@ class GatewayServer:
     def __init__(
         self,
         orchestrator: Orchestrator,
-        host:         str  = "0.0.0.0",
-        port:         int  = 8080,
-        cors:         bool = True,
-        log_level:    str  = "INFO",
+        host:         str                    = "0.0.0.0",
+        port:         int                    = 8080,
+        cors:         bool                   = True,
+        log_level:    str                    = "INFO",
+        api_keys:     Optional[List[str]]    = None,
     ):
+        """
+        Args:
+            orchestrator: An :class:`Orchestrator` instance (required).
+            host:         Bind address (default ``0.0.0.0``).
+            port:         Bind port (default ``8080``).
+            cors:         If True, add permissive CORS headers to all responses.
+            log_level:    Python logging level string (default ``"INFO"``).
+            api_keys:     Accepted API keys.  When set, all non-public endpoints
+                          require ``Authorization: Bearer <key>`` or
+                          ``X-API-Key: <key>``.  Pass ``None`` (default) to
+                          disable authentication entirely.
+        """
         if _AIOHTTP_MISSING:
             raise ImportError("aiohttp is required for GatewayServer: pip install aiohttp")
 
@@ -82,6 +110,9 @@ class GatewayServer:
         self._host      = host
         self._port      = port
         self._cors      = cors
+        self._api_keys: Optional[Set[str]] = (
+            set(api_keys) if api_keys else None
+        )
         logging.basicConfig(level=getattr(logging, log_level.upper(), logging.INFO))
 
     # ── public ────────────────────────────────────────────────────────────
@@ -121,6 +152,10 @@ class GatewayServer:
         app.router.add_post("/pipeline",                  self._handle_pipeline)
         app.router.add_post("/stream",                    self._handle_stream_chat)
         app.router.add_post("/v1/chat/completions",       self._handle_openai_compat)
+        # Auth must run before CORS so preflights (OPTIONS) pass through,
+        # but protected routes are checked before any handler fires.
+        if self._api_keys is not None:
+            app.middlewares.append(self._auth_middleware)
         if self._cors:
             app.middlewares.append(self._cors_middleware)
         return app
@@ -191,8 +226,6 @@ class GatewayServer:
             stream      = body.get("stream", False),
             mode        = "generate",
         )
-        resp = await self._orch.ahandle(greq)
-
         if greq.stream:
             return await self._openai_stream(greq, request)
 
@@ -360,6 +393,59 @@ class GatewayServer:
         except Exception:
             pass
         return response
+
+    # ── Auth middleware ────────────────────────────────────────────────────
+
+    # Endpoints that never require a key (health probes, info page).
+    _PUBLIC_PATHS = frozenset({"/", "/health"})
+
+    async def _auth_middleware(self, request, handler):
+        """
+        Reject requests that do not carry a valid API key.
+
+        Accepted header forms::
+
+            Authorization: Bearer <key>
+            X-API-Key: <key>
+
+        Public paths (``/``, ``/health``) bypass the check so that load
+        balancer health probes and info pages remain accessible.
+        OPTIONS requests are always passed through (CORS preflight).
+        """
+        from aiohttp import web
+
+        if request.method == "OPTIONS" or request.path in self._PUBLIC_PATHS:
+            return await handler(request)
+
+        key = self._extract_key(request)
+        if key is None or key not in self._api_keys:
+            logger.warning(
+                "[auth] 401 %s %s — %s",
+                request.method, request.path,
+                "missing key" if key is None else "invalid key",
+            )
+            return web.json_response(
+                {
+                    "ok":      False,
+                    "error":   "Unauthorized",
+                    "message": (
+                        "Provide a valid API key via "
+                        "'Authorization: Bearer <key>' or 'X-API-Key: <key>'"
+                    ),
+                },
+                status=401,
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+
+        return await handler(request)
+
+    @staticmethod
+    def _extract_key(request) -> Optional[str]:
+        """Return the API key from the request headers, or None."""
+        auth = request.headers.get("Authorization", "")
+        if auth.startswith("Bearer "):
+            return auth[len("Bearer "):]
+        return request.headers.get("X-API-Key") or None
 
     # ── CORS middleware ────────────────────────────────────────────────────
 

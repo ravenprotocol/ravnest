@@ -64,6 +64,10 @@ def parse_args():
     p.add_argument("--log-level",        default="INFO",      metavar="LEVEL")
     p.add_argument("--no-cors",          action="store_true",
                    help="Disable CORS headers")
+    p.add_argument("--api-key",          default=None,        metavar="KEY",
+                   help="Require this single API key on protected endpoints")
+    p.add_argument("--api-keys",         default=[], nargs="+", metavar="KEY",
+                   help="Accept multiple API keys (space-separated)")
     return p.parse_args()
 
 
@@ -91,16 +95,26 @@ def main():
     if not args.compute_registry:
         _try_attach_local_ollama(orch)
 
+    all_keys = list(args.api_keys)
+    if args.api_key:
+        all_keys.insert(0, args.api_key)
+    api_keys = all_keys if all_keys else None
+
     server = GatewayServer(
         orchestrator = orch,
         host         = args.host,
         port         = args.port,
         cors         = not args.no_cors,
         log_level    = args.log_level,
+        api_keys     = api_keys,
     )
 
-    print(f"Ravnest Gateway  →  http://{args.host}:{args.port}")
-    print("Endpoints: /chat  /query  /rag  /pipeline  /v1/chat/completions  /health  /nodes")
+    print(f"Ravnest Gateway  \u2192  http://{args.host}:{args.port}")
+    print("Endpoints: /chat  /stream  /query  /rag  /pipeline  /v1/chat/completions  /health  /nodes")
+    if api_keys:
+        print(f"Auth: API key required ({len(api_keys)} key(s) configured)")
+    else:
+        print("Auth: disabled (pass --api-key to enable)")
     server.run()
 
 
