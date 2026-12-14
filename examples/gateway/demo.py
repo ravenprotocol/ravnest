@@ -409,6 +409,78 @@ def test_run_gateway_argparse():
     check("run_gateway has main()",        hasattr(rg, "main"))
 
 
+def test_server_auth():
+    _sep("GatewayServer — auth middleware")
+
+    try:
+        import asyncio
+        from aiohttp.test_utils import TestClient, TestServer
+        from ravnest.gateway.server import GatewayServer
+    except ImportError:
+        skip("GatewayServer auth", "aiohttp not installed")
+        return
+
+    orch   = Orchestrator()
+    secret = "sk-test-key"
+
+    async def _run():
+        server = GatewayServer(orch, port=0, api_keys=[secret])
+        app    = server._build_app()
+        async with TestClient(TestServer(app)) as client:
+            # ── public endpoints pass without a key ───────────────────────
+            r = await client.get("/")
+            check("GET / (public, no key) → 200", r.status == 200)
+
+            r = await client.get("/health")
+            check("GET /health (public, no key) → 200/207", r.status in (200, 207))
+
+            # ── protected endpoints reject missing key ────────────────────
+            r = await client.post("/chat",
+                                  json={"prompt": "hi"},
+                                  headers={"Content-Type": "application/json"})
+            check("POST /chat (no key) → 401", r.status == 401)
+            body = await r.json()
+            check("401 body has 'error'", "error" in body)
+            check("WWW-Authenticate header present",
+                  "WWW-Authenticate" in r.headers)
+
+            r = await client.get("/nodes")
+            check("GET /nodes (no key) → 401", r.status == 401)
+
+            # ── correct Bearer key is accepted ────────────────────────────
+            r = await client.post("/chat",
+                                  json={"prompt": "hi"},
+                                  headers={
+                                      "Content-Type":  "application/json",
+                                      "Authorization": f"Bearer {secret}",
+                                  })
+            # Will fail (no backend) but must NOT be 401
+            check("POST /chat (Bearer key) → not 401", r.status != 401)
+
+            # ── correct X-API-Key header is accepted ──────────────────────
+            r = await client.post("/chat",
+                                  json={"prompt": "hi"},
+                                  headers={
+                                      "Content-Type": "application/json",
+                                      "X-API-Key":    secret,
+                                  })
+            check("POST /chat (X-API-Key) → not 401", r.status != 401)
+
+            # ── wrong key is rejected ─────────────────────────────────────
+            r = await client.post("/chat",
+                                  json={"prompt": "hi"},
+                                  headers={
+                                      "Content-Type":  "application/json",
+                                      "Authorization": "Bearer wrong-key",
+                                  })
+            check("POST /chat (wrong key) → 401", r.status == 401)
+
+    try:
+        asyncio.run(_run())
+    except Exception as exc:
+        check("auth middleware smoke test", False, note=str(exc))
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # Live tests
 # ─────────────────────────────────────────────────────────────────────────────
@@ -498,6 +570,7 @@ def main():
     test_gateway_response()
     test_mode_inference()
     test_server_structural()
+    test_server_auth()
     test_run_gateway_argparse()
 
     # Async tests

@@ -22,6 +22,7 @@ import json
 import sys
 import time
 import urllib.request
+import urllib.error
 
 
 def ask(question: str, agent_url: str, timeout: float = 120.0) -> dict:
@@ -46,6 +47,69 @@ def ask(question: str, agent_url: str, timeout: float = 120.0) -> dict:
     )
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return json.loads(r.read())
+
+
+def ask_stream(question: str, agent_url: str, timeout: float = 120.0) -> None:
+    """
+    Send a question to the agent node and print tokens as they arrive.
+
+    Hits the NodeServer ``/stream`` endpoint (NDJSON).  Each line is::
+
+        {"token": "<text>"}  — print immediately
+        {"done": true}       — stop
+        {"error": "..."}     — raise
+    """
+    payload = json.dumps({
+        "node_type": "agent",
+        "action":    "run",
+        "payload": {
+            "messages":    [{"role": "user", "content": question}],
+            "max_steps":   6,
+            "max_tokens":  512,
+            "temperature": 0.1,
+        },
+    }).encode()
+
+    req = urllib.request.Request(
+        f"{agent_url}/stream",
+        data    = payload,
+        headers = {"Content-Type": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            print("\nA: ", end="", flush=True)
+            buf = b""
+            while True:
+                chunk = r.read(64)
+                if not chunk:
+                    break
+                buf += chunk
+                while b"\n" in buf:
+                    line, buf = buf.split(b"\n", 1)
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        obj = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if obj.get("done"):
+                        print()  # newline after final token
+                        return
+                    if "error" in obj:
+                        print()
+                        raise RuntimeError(obj["error"])
+                    token = obj.get("token", "")
+                    if token:
+                        print(token, end="", flush=True)
+            print()
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            # Server doesn't support /stream — fall back to full response
+            data = ask(question, agent_url, timeout=timeout)
+            print_response(data, 0.0)
+        else:
+            raise
 
 
 def print_response(data: dict, elapsed: float) -> None:
@@ -84,6 +148,8 @@ def main():
     p.add_argument("--agent-url",  default="http://localhost:8767")
     p.add_argument("--repl",       action="store_true",
                    help="Start an interactive question REPL")
+    p.add_argument("--stream",     action="store_true",
+                   help="Stream tokens as they are generated (hits /stream endpoint)")
     p.add_argument("--timeout",    default=120.0, type=float)
     args = p.parse_args()
 
@@ -96,11 +162,15 @@ def main():
         sys.exit(1)
 
     print(f"Q: {args.question}")
-    print("   (thinking…)")
-    t0   = time.time()
+    t0 = time.time()
     try:
-        data = ask(args.question, args.agent_url, timeout=args.timeout)
-        print_response(data, time.time() - t0)
+        if args.stream:
+            ask_stream(args.question, args.agent_url, timeout=args.timeout)
+            print(f"   [{time.time() - t0:.1f}s  |  streamed]")
+        else:
+            print("   (thinking…)")
+            data = ask(args.question, args.agent_url, timeout=args.timeout)
+            print_response(data, time.time() - t0)
     except Exception as exc:
         print(f"\nERROR: {exc}")
         sys.exit(1)
